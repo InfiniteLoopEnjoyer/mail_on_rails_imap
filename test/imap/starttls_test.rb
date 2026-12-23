@@ -234,6 +234,56 @@ class StarttlsTest < Minitest::Test
     assert_operator monotonic - started, :<, 4
   end
 
+  # Audit 2026-12-22 M9: the bound is on the handshake as a whole. A
+  # ClientHello sent a byte at a time, each byte inside the timeout,
+  # used to reset a per-read timeout for as long as the peer liked.
+  HELLO_START = [ 0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xfc, 0x03, 0x03 ].pack("C*") + ("\0" * 64)
+
+  test "a starttls handshake trickled inside the timeout is cut off at the handshake deadline" do
+    client = plaintext_session(spec: { handshake_timeout: 0.6, timeout: 30, preauth_timeout: 30 })
+    client.gets("\r\n")
+    assert_match(/\Aa1 OK Begin TLS/, command(client, "a1", "STARTTLS"))
+    started = monotonic
+    closed_after = nil
+    HELLO_START.each_byte do |byte|
+      if client.wait_readable(0.2) && client.read_nonblock(1, exception: false).nil?
+        closed_after = monotonic - started
+        break
+      end
+      client.write(byte.chr)
+    rescue Errno::ECONNRESET, Errno::EPIPE
+      closed_after = monotonic - started
+      break
+    end
+
+    assert closed_after, "the server never closed a handshake that trickled for #{(monotonic - started).round(1)}s"
+    assert_operator closed_after, :<, 1.8
+  end
+
+  # ...and it is the smaller of the handshake allowance and what is left
+  # of the time a stranger gets to log in at all.
+  test "the starttls handshake is given no longer than the pre-auth deadline has left" do
+    given = Queue.new
+    original = MailOnRails::Netserv::Tls.method(:accept)
+    MailOnRails::Netserv::Tls.define_singleton_method(:accept) do |raw, ctx, timeout: nil|
+      given << timeout
+      original.call(raw, ctx, timeout: timeout)
+    end
+
+    client = plaintext_session(spec: { handshake_timeout: 30, preauth_deadline: 20 })
+    client.gets("\r\n")
+    sleep 0.3
+    assert_match(/\Aa1 OK Begin TLS/, command(client, "a1", "STARTTLS"))
+    assert_operator given.pop, :<=, 19.7
+
+    client = plaintext_session(spec: { handshake_timeout: 2, preauth_deadline: 20 })
+    client.gets("\r\n")
+    assert_match(/\Aa1 OK Begin TLS/, command(client, "a1", "STARTTLS"))
+    assert_equal 2, given.pop
+  ensure
+    MailOnRails::Netserv::Tls.define_singleton_method(:accept, original)
+  end
+
   # Before authentication only PREAUTH_TIMEOUT of silence is allowed; after
   # a login the configured session timeout applies.
   test "an unauthenticated session times out on the short pre-auth bound" do

@@ -93,9 +93,12 @@ class SearchLimitsTest < Minitest::Test
   end
 
   # The kind of search a client builds from a user's filter rules, or to
-  # find a set of messages by id: a few dozen terms.
+  # find a set of messages by id: a few dozen terms. Keys answered from
+  # the raw message are held to MAX_SEARCH_RAW_KEYS different ones (audit
+  # 2026-12-22 L30), which has to stay above what such a chain needs.
   test "a forty-term OR chain of header searches is well under the cap" do
     c = selected(4)
+    assert_operator Server::MAX_SEARCH_RAW_KEYS, :>=, 40
     ids = (1..40).map { |i| "HEADER Message-ID <id#{i}@x.test>" }
     chain = ids[0..-2].map { |term| "OR #{term}" }.join(" ") + " #{ids.last}"
 

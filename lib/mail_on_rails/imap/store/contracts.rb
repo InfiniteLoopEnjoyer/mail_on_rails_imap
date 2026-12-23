@@ -294,6 +294,94 @@ module MailOnRails
             assert_equal :notfound, store.select_mailbox(account_id, "Nope")[:code]
           end
 
+          # -- refresh_mailbox (optional) ----------------------------------------
+          # refresh_mailbox(account_id, mailbox_id) is select_mailbox for a
+          # mailbox the caller already holds the id of: the same hash, for
+          # that mailbox whatever it is called now, and notfound once it
+          # is gone or when the id is not this account's. The IMAP server
+          # refreshes a selected mailbox's snapshot from it (NOOP, IDLE),
+          # because a name can come to mean another mailbox while a
+          # session has one selected - renamed, or deleted and created
+          # again, by a second session - and the id cannot. A store
+          # without it is asked select_mailbox by name, and the server
+          # then uses the answer only if its mailbox_id is the selected
+          # one; either way a mailbox that is gone ends the session.
+
+          def refresh_seed
+            skip "store does not implement refresh_mailbox" unless store.respond_to?(:refresh_mailbox)
+            store.create_mailbox(account_id, "Work")
+            store.append(account_id, "Work", RAW_CRLF, [ "\\Seen" ], nil)
+            store.select_mailbox(account_id, "Work")
+          end
+
+          def test_refresh_mailbox_is_the_select_answer_by_id
+            selected = refresh_seed
+            assert_equal selected, store.refresh_mailbox(account_id, selected[:mailbox_id])
+          end
+
+          def test_refresh_mailbox_follows_a_rename_and_never_answers_for_a_reused_name
+            selected = refresh_seed
+            store.rename_mailbox(account_id, "Work", "Archive")
+            store.create_mailbox(account_id, "Work")
+            store.append(account_id, "Work", RAW_CRLF, [], nil)
+            store.append(account_id, "Work", RAW_CRLF, [], nil)
+
+            refreshed = store.refresh_mailbox(account_id, selected[:mailbox_id])
+            assert_equal "Archive", refreshed[:name]
+            assert_equal selected[:messages], refreshed[:messages]
+            assert_equal selected[:uid_validity], refreshed[:uid_validity]
+            refute_equal selected[:mailbox_id], store.select_mailbox(account_id, "Work")[:mailbox_id]
+          end
+
+          def test_refresh_mailbox_is_notfound_once_deleted_or_for_another_account
+            selected = refresh_seed
+            other = create_account(email: "bystander@example.test", password: PASSWORD)
+            assert_equal :notfound, store.refresh_mailbox(other, selected[:mailbox_id])[:code]
+
+            store.delete_mailbox(account_id, "Work")
+            store.create_mailbox(account_id, "Work")
+            assert_equal :notfound, store.refresh_mailbox(account_id, selected[:mailbox_id])[:code]
+          end
+
+          # UIDVALIDITY names one incarnation of a mailbox: a client that
+          # cached uid 1 of the old "Zed" must not take the new Zed's uid
+          # 1 for it, however quickly the one followed the other.
+          def test_uid_validity_differs_for_a_mailbox_deleted_and_created_again
+            values = 5.times.map do
+              store.create_mailbox(account_id, "Zed")
+              validity = store.select_mailbox(account_id, "Zed")[:uid_validity]
+              store.delete_mailbox(account_id, "Zed")
+              validity
+            end
+            assert_equal values.uniq, values
+            refute_includes values, store.select_mailbox(account_id, "INBOX")[:uid_validity]
+          end
+
+          # -- keywords per message ------------------------------------------------
+          # A store bounds what one message carries in keywords (flags
+          # without a leading backslash; 32 of them and 1024 bytes
+          # together in both stores here): the flags of every message are
+          # held by each session that selects the mailbox. A write that
+          # would grow a message's keywords past the bound is refused
+          # whole with code :limit - the IMAP server's NO [LIMIT] - and
+          # changes nothing. System flags never count.
+
+          def test_keywords_past_the_per_message_bound_are_refused_with_limit
+            keywords = (1..33).map { |i| "kw#{i}" }
+            assert_equal :limit, store.append(account_id, "INBOX", RAW_CRLF, keywords, nil)[:code]
+
+            uid = store.append(account_id, "INBOX", RAW_CRLF, keywords.first(30), nil)[:uid]
+            spare = store.append(account_id, "INBOX", RAW_CRLF, [], nil)[:uid]
+            mailbox_id = store.select_mailbox(account_id, "INBOX")[:mailbox_id]
+
+            assert_equal :limit, store.store_flags(mailbox_id, [ spare, uid ], "+", %w[a b c])[:code]
+            assert_equal [ [], keywords.first(30) ], store.select_mailbox(account_id, "INBOX")[:messages].map { |m| m[1] }.sort_by(&:length)
+            assert_equal :limit, store.store_flags(mailbox_id, [ uid ], "=", [ "k" * 255 ] * 5)[:code]
+
+            updated = store.store_flags(mailbox_id, [ uid ], "+", %w[\\Seen \\Deleted a b])[:messages]
+            assert_equal 34, updated.first[1].length
+          end
+
           def test_append_assigns_ascending_uids_and_bumps_uid_next
             assert_equal 1, store.append(account_id, "INBOX", RAW_CRLF, [], nil)[:uid]
             assert_equal 2, store.append(account_id, "INBOX", RAW_CRLF, [ "\\Seen" ], nil)[:uid]
@@ -558,6 +646,15 @@ module MailOnRails
           # RFC 3501 substrings); it must never hit body-scope on text
           # that appears only in headers. Stores without search_text skip
           # these - the IMAP server falls back to its own substring scan.
+          #
+          # All three search calls (search_text, search_header,
+          # search_meta) may give up on a query that runs too long and
+          # return { error: ..., code: :limit } in place of uids: the
+          # IMAP server then fails the command with NO [LIMIT] instead of
+          # reading it as "nothing matched". Any other error hash still
+          # matches nothing. The server asks at most 16 different
+          # store-answered keys per command, and never sends a query
+          # string longer than 1024 bytes, holding a NUL, or not UTF-8.
 
           SEARCHABLE_RAW = "From: sender@example.test\r\nTo: rcpt@example.test\r\n" \
                            "Subject: quarterly numbers\r\n\r\nThe kumquat budget is ready.\r\n"

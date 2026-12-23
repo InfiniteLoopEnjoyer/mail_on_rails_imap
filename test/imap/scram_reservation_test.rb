@@ -68,15 +68,97 @@ class ScramReservationTest < ScramSessionTest
     assert_equal [ [ :lookup, true ], [ :failure, [ :hold, EMAIL ] ] ], @store.calls
   end
 
-  test "an exchange cancelled after the challenge keeps its reservation" do
+  # Audit 2026-12-22 M7: an exchange that got its challenge and no
+  # verdict used to be nobody's failure - counted against the account,
+  # never logged, never banned. Each way of walking away now reports it,
+  # once, with the reservation the lookup took.
+  test "an exchange cancelled after the challenge is reported as a failure, once" do
     client = session
     server_first, = begin_exchange(client, "a1")
     assert server_first
     client.write("*\r\n")
-    read_until_tagged(client, "a1")
+    assert_match(/\Aa1 BAD Authentication cancelled/, read_until_tagged(client, "a1"))
+    assert_match(/^a2 OK/, command(client, "a2", "LOGOUT"))
+    client.close
+    @cleanup.each(&:call).clear
 
-    assert_equal [ :lookup, true ], @store.calls.first
-    refute(@store.calls.any? { |call| call.first == :success }, "a cancelled exchange is never refunded")
+    assert_equal [ [ :lookup, true ], [ :failure, [ :hold, EMAIL ] ] ], @store.calls
+  end
+
+  test "a connection dropped after the challenge is reported as a failure at teardown" do
+    client = session
+    server_first, = begin_exchange(client, "a1")
+    assert server_first
+    client.close
+    @cleanup.each(&:call).clear
+
+    assert_equal [ [ :lookup, true ], [ :failure, [ :hold, EMAIL ] ] ], @store.calls
+  end
+
+  test "an exchange left open until the read timeout is reported as a failure" do
+    client = session(spec: { preauth_timeout: 0.2 })
+    server_first, = begin_exchange(client, "a1")
+    assert server_first
+    assert_nil client.gets("\r\n"), "the server hangs up at its timeout"
+    @cleanup.each(&:call).clear
+
+    assert_equal [ [ :lookup, true ], [ :failure, [ :hold, EMAIL ] ] ], @store.calls
+  end
+
+  test "a client-final without a proof is reported with its reservation" do
+    client = session
+    server_first, = begin_exchange(client, "a1")
+    assert server_first
+    client.write("#{b64("c=biws,r=whatever")}\r\n")
+    assert_match(/\Aa1 NO \[AUTHENTICATIONFAILED\]/, read_until_tagged(client, "a1"))
+    client.close
+    @cleanup.each(&:call).clear
+
+    assert_equal [ [ :lookup, true ], [ :failure, [ :hold, EMAIL ] ] ], @store.calls
+  end
+
+  test "an abandoned exchange counts toward the accept-side lockout like a wrong proof" do
+    failures = 0
+    client = session(on_auth_failure: -> { failures += 1 })
+    server_first, = begin_exchange(client, "a1")
+    assert server_first
+    client.write("*\r\n")
+    read_until_tagged(client, "a1")
+    server_first, = begin_exchange(client, "a2")
+    assert server_first
+    client.close
+    @cleanup.each(&:call).clear
+
+    assert_equal 2, failures
+    assert_equal 2, @store.calls.count { |call| call.first == :failure }
+  end
+
+  test "an exchange that never reached its challenge has nothing to report" do
+    client = session
+    client.write("a1 AUTHENTICATE SCRAM-SHA-256\r\n")
+    assert_equal "+ \r\n", client.gets("\r\n")
+    client.write("*\r\n")
+    read_until_tagged(client, "a1")
+    client.close
+    @cleanup.each(&:call).clear
+
+    assert_empty @store.calls
+  end
+
+  # A store without reservations (the memory store) still learns of it.
+  test "an abandoned exchange is a counted failure for a store without reservations" do
+    recorded = []
+    @store = MailOnRails::Imap::Store::Memory.new
+    @store.define_singleton_method(:record_auth_failure) { |email, **options| recorded << [ email, options ]; {} }
+    @account_id = @store.add_account(email: EMAIL, password: PASSWORD)
+    client = session
+    server_first, = begin_exchange(client, "a1")
+    assert server_first
+    client.close
+    @cleanup.each(&:call).clear
+
+    assert_equal [ EMAIL ], recorded.map(&:first)
+    refute recorded.first.last.key?(:reservation)
   end
 
   test "a store without record_auth_success is asked the old way" do

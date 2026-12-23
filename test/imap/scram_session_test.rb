@@ -29,13 +29,15 @@ class ScramSessionTest < Minitest::Test
 
   # Sessions are built as an implicit-TLS listener would, so AUTHENTICATE
   # is permitted on this (plain) loopback socket.
-  def session
+  def session(spec: {}, on_auth_failure: nil)
     server = TCPServer.new("127.0.0.1", 0)
     client = TCPSocket.new("127.0.0.1", server.addr[1])
     client.timeout = 5
     session_socket = server.accept
     thread = Thread.new do
-      MailOnRails::ImapServer::Session.new(session_socket, @store, { tls: :implicit }, nil).run
+      session = MailOnRails::ImapServer::Session.new(session_socket, @store, { tls: :implicit }.merge(spec), nil)
+      session.on_auth_failure = on_auth_failure
+      session.run
     end
     @cleanup << -> { client.close }
     @cleanup << -> { thread.join(5) }

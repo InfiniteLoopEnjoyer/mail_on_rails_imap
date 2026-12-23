@@ -196,16 +196,16 @@ class ImapBackendTest < MailOnRails::Testing::Database::TestCase
     read_until_tagged(client, tag)
   end
 
-  # Time.strptime accepts a nine-digit year; whatever the adapter then
-  # does with it (SQLite stores it, PostgreSQL raises), the reply names no
-  # adapter, table or SQL.
+  # Time.strptime accepts a nine-digit year, which SQLite stored and
+  # PostgreSQL raised on; the session now refuses such a date itself
+  # (audit 2026-12-22). Whatever else makes the database reject the
+  # write, the reply names no adapter, table or SQL.
   test "an APPEND the database rejects answers a fixed temporary failure" do
     with_wire_session do |client|
       reply = wire_append(client, "a1", RAW, date: "01-Jan-999999999 00:00:00 +0000")
-      assert_match(/\Aa1 (OK|NO \[UNAVAILABLE\] APPEND failed: temporary server error)\r\n\z/, reply)
-      refute_match(/ActiveRecord|PG::|SQLite|Mysql|SELECT|INSERT|mail_on_rails_/, reply)
+      assert_equal "a1 BAD Invalid APPEND date-time\r\n", reply
 
-      # Force the adapter failure regardless of what SQLite tolerates.
+      # The adapter failure itself, forced.
       singleton = MailOnRails::EmailMessage.singleton_class
       original = MailOnRails::EmailMessage.method(:deliver_raw)
       singleton.define_method(:deliver_raw) do |*_args, **_kwargs|

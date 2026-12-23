@@ -275,9 +275,9 @@ class CveWireTest < Minitest::Test
     assert_match(/\Ak3 OK/, command(c, "k3", "NOOP"))
   end
 
-  # The keyword grammar and caps: atom-specials, 8-bit, over-long, and
-  # too many keywords are BAD on STORE and APPEND alike; a plain keyword
-  # at the size cap is fine.
+  # The keyword grammar and caps: atom-specials, 8-bit and over-long
+  # keywords are BAD on STORE and APPEND alike, more keywords than a
+  # message may carry NO [LIMIT]; a plain keyword at the size cap is fine.
   test "keyword flags must be short atoms and few" do
     @store.append(@account_id, "INBOX", "From: s@r.test\r\nSubject: k\r\n\r\nx\r\n", [], nil)
     c = connect
@@ -288,7 +288,7 @@ class CveWireTest < Minitest::Test
       assert_match(/\Ab#{i} BAD/, read_until_tagged(c, "b#{i}"), bad.inspect)
     end
     many = Array.new(MailOnRails::ImapServer::MAX_KEYWORDS + 1) { |i| "kw#{i}" }.join(" ")
-    assert_match(/\Ab9 BAD/, command(c, "b9", "STORE 1 +FLAGS (#{many})"))
+    assert_match(/\Ab9 NO \[LIMIT\]/, command(c, "b9", "STORE 1 +FLAGS (#{many})"))
     assert_match(/\Ab10 BAD/, append(c, "b10", "INBOX", "x", flags: [ "bad]kw" ]))
     assert_match(/^b11 OK/, command(c, "b11", "STORE 1 +FLAGS (#{"k" * max} $Label1)"))
     assert_match(/FLAGS \(#{"k" * max} \$Label1\)/, command(c, "b12", "FETCH 1 (FLAGS)"))
@@ -382,7 +382,7 @@ class CveWireTest < Minitest::Test
       "CREATE" => command(c, "f1", "CREATE Box"),
       "DELETE" => command(c, "f2", "DELETE Sent"),
       "RENAME" => command(c, "f3", "RENAME Sent Sent2"),
-      "APPEND" => append(c, "f4", "INBOX", "Subject: x\r\n\r\nbody\r\n", date: "01-Jan-999999999 00:00:00 +0000"),
+      "APPEND" => append(c, "f4", "INBOX", "Subject: x\r\n\r\nbody\r\n", date: "01-Jan-2024 00:00:00 +0000"),
       "COPY" => command(c, "f5", "COPY 1 Sent"),
       "MOVE" => command(c, "f6", "MOVE 1 Sent")
     }

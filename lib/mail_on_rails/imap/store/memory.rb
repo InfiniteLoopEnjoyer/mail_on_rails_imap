@@ -50,6 +50,19 @@ module MailOnRails
         IP_BLOCK_SECONDS = 900
         ACCOUNT_BLOCK_SECONDS = 300
 
+        # What one message may carry in keywords (flags that do not start
+        # with a backslash), in number and in bytes together: the app
+        # model's bounds (EmailMessage::MAX_KEYWORDS, MAX_KEYWORD_BYTES).
+        # A write that would grow a message's keywords past them is
+        # refused with code :limit.
+        MAX_KEYWORDS = 32
+        MAX_KEYWORD_BYTES = 1024
+        # New mailboxes take uid_validity from here upward, one each (as
+        # the app's mailboxes take theirs from their row id): the clock
+        # second it used to be was shared by a mailbox deleted and created
+        # again within it, uids restarting at 1 under the same validity.
+        UID_VALIDITY_BASE = 2_000_000_000
+
         def initialize(logger: nil, tombstone_limit: TOMBSTONE_LIMIT,
                        window_seconds: WINDOW_SECONDS,
                        max_ip_failures: MAX_IP_FAILURES, max_account_failures: MAX_ACCOUNT_FAILURES,
@@ -242,15 +255,21 @@ module MailOnRails
             mailbox = find_mailbox(account, name)
             return { error: "no such mailbox", code: :notfound } unless mailbox
 
-            {
-              mailbox_id: mailbox[:id],
-              name: mailbox[:name],
-              mailbox_object_id: object_id_for(mailbox),
-              uid_validity: mailbox[:uid_validity],
-              uid_next: mailbox[:uid_next],
-              highest_modseq: mailbox[:highest_modseq],
-              messages: sorted(mailbox).map { |m| [ m[:uid], m[:flags].dup, m[:modseq] ] }
-            }
+            snapshot(mailbox)
+          end
+        end
+
+        # The select_mailbox answer for a mailbox found by its id (see
+        # the contract): what a session refreshes its snapshot from, so
+        # that a name which has come to mean another mailbox is never
+        # adopted. notfound once the mailbox is gone.
+        def refresh_mailbox(account_id, mailbox_id)
+          @lock.synchronize do
+            account = @accounts.fetch(account_id) { return internal_error("unknown account") }
+            mailbox = account[:mailboxes].each_value.find { |m| m[:id] == mailbox_id }
+            return { error: "no such mailbox", code: :notfound } unless mailbox
+
+            snapshot(mailbox)
           end
         end
 
@@ -293,16 +312,25 @@ module MailOnRails
             mailbox = mailbox_by_id(mailbox_id)
             wanted = uids.to_set
             messages = mailbox ? sorted(mailbox).select { |m| wanted.include?(m[:uid]) } : []
-            updated = messages.map do |m|
-              # Flags are case-insensitive atoms: adding "Custom1" to a
-              # message flagged "custom1" is a no-op, and removing it
-              # matches regardless of case (first-seen spelling is kept).
+            # Flags are case-insensitive atoms: adding "Custom1" to a
+            # message flagged "custom1" is a no-op, and removing it
+            # matches regardless of case (first-seen spelling is kept).
+            changes = messages.map do |m|
               new_flags =
                 case mode
                 when "+" then m[:flags] + flags.reject { |f| m[:flags].any? { |e| e.casecmp?(f) } }
                 when "-" then m[:flags].reject { |e| flags.any? { |f| e.casecmp?(f) } }
                 else flags.dup
                 end
+              [ m, new_flags ]
+            end
+            # All or nothing: one message past the keyword bound refuses
+            # the whole store.
+            if changes.any? { |m, new_flags| keywords_grow_past_limit?(m[:flags], new_flags) }
+              return { error: "too many keywords on a message", code: :limit }
+            end
+
+            updated = changes.map do |m, new_flags|
               # A store that changes nothing gets no new modseq: clients
               # would otherwise re-sync messages whose state is identical.
               if new_flags.sort != m[:flags].sort
@@ -342,6 +370,10 @@ module MailOnRails
             incoming = raw.gsub(/(?<!\r)\n/, "\r\n").bytesize
             if over_quota?(account, incoming)
               return { error: "#{account[:email]} is over its storage quota", code: :overquota }
+            end
+
+            if keywords_grow_past_limit?([], Array(flags))
+              return { error: "too many keywords on a message", code: :limit }
             end
 
             internal_date = internal_date_epoch ? Time.at(internal_date_epoch) : Time.now
@@ -565,8 +597,37 @@ module MailOnRails
         end
 
         def new_mailbox(name)
-          { id: next_id(:mailbox), name: name, uid_validity: Time.now.to_i, uid_next: 1,
+          id = next_id(:mailbox)
+          { id: id, name: name, uid_validity: UID_VALIDITY_BASE + id, uid_next: 1,
             highest_modseq: 1, messages: [], tombstones: [], tombstone_floor: 0 }
+        end
+
+        def snapshot(mailbox)
+          {
+            mailbox_id: mailbox[:id],
+            name: mailbox[:name],
+            mailbox_object_id: object_id_for(mailbox),
+            uid_validity: mailbox[:uid_validity],
+            uid_next: mailbox[:uid_next],
+            highest_modseq: mailbox[:highest_modseq],
+            messages: sorted(mailbox).map { |m| [ m[:uid], m[:flags].dup, m[:modseq] ] }
+          }
+        end
+
+        def keyword_load(flags)
+          keywords = flags.reject { |f| f.start_with?("\\") }
+          [ keywords.length, keywords.sum(&:bytesize) ]
+        end
+
+        # True when +after+ is past the keyword bounds and holds more
+        # keywords (or keyword bytes) than +before+ did: a message may
+        # always lose keywords or change its system flags.
+        def keywords_grow_past_limit?(before, after)
+          count, bytes = keyword_load(after)
+          return false if count <= MAX_KEYWORDS && bytes <= MAX_KEYWORD_BYTES
+
+          had, had_bytes = keyword_load(before)
+          count > had || bytes > had_bytes
         end
 
         # Records [uid, modseq] for an expunged message, pruning history

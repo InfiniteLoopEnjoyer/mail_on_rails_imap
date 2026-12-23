@@ -106,9 +106,31 @@ module MailOnRails
         end
         type = "text" if type.nil? || type.empty?
         subtype = "plain" if subtype.nil? || subtype.empty?
+        type, subtype = token_media_type(type, subtype)
         [ type, subtype, params ]
       rescue StandardError
         [ "text", "plain", {} ]
+      end
+
+      # An RFC 2045 token, at most the 127 characters RFC 6838 section 4.2
+      # allows a media type name.
+      MEDIA_TOKEN = /\A[!#$%&'*+\-.^_`{|}~0-9A-Za-z]{1,127}\z/
+
+      # The type and subtype as the rest of this module may use them. The
+      # header is the sender's, and BODYSTRUCTURE sends both names in
+      # positions where a client expects a short quoted string: a name
+      # with a line break, an 8-bit byte or 600 characters went out as a
+      # literal there, which strict parsers refuse (and, read after a type
+      # of "mixed", take for a multipart). A name that is not a token
+      # names no media type, so the part is opaque data (RFC 2049 section
+      # 2 item 5: application/octet-stream); a multipart keeps its
+      # structure and reads as mixed, as RFC 2046 section 5.1.3 treats a
+      # subtype nobody recognises.
+      def token_media_type(type, subtype)
+        return [ "application", "octet-stream" ] unless type.match?(MEDIA_TOKEN)
+        return [ type, subtype ] if subtype.match?(MEDIA_TOKEN)
+
+        type == "multipart" ? [ type, "mixed" ] : [ "application", "octet-stream" ]
       end
 
       # Splits a multipart body at its boundary lines into at most +limit+
@@ -195,7 +217,11 @@ module MailOnRails
           # machine word is a RangeError as an array index.
           return nil unless cur && n.positive? && n <= MAX_PARTS
 
+          # A message/rfc822 part past the parse limits (depth, part or
+          # copy budget) has no parsed message inside: it names no parts.
           cur = cur.embedded if cur.message_rfc822?
+          return nil unless cur
+
           if cur.multipart?
             cur.children.to_a[n - 1]
           elsif n == 1
@@ -268,12 +294,18 @@ module MailOnRails
         "(#{quote(type.upcase)} #{params.empty? ? "NIL" : params_list(params)})"
       end
 
-      # body-fld-lang: NIL, a single language tag, or a parenthesized list.
+      # body-fld-lang: NIL, a single language tag, or a parenthesized list
+      # of at least one. "Content-Language: ," names no language; the
+      # empty list "()" it used to produce is outside the grammar, and a
+      # strict client that met it dropped the connection on every FETCH
+      # of that message's range.
       def language(part)
         value = part.headers["content-language"]&.first
         return "NIL" if value.nil? || value.strip.empty?
 
         langs = value.split(",").map(&:strip).reject(&:empty?)
+        return "NIL" if langs.empty?
+
         langs.length == 1 ? quote(langs.first) : "(#{langs.map { |l| quote(l) }.join(" ")})"
       end
 
@@ -426,7 +458,9 @@ module MailOnRails
       # coerced to UTF-8, whitespace collapsed, then capped at 200 chars /
       # 256 octets per the RFC. Always valid UTF-8, whatever the message
       # declares or contains: everything up to the transcode works on
-      # bytes, and the transcode replaces what it cannot read.
+      # bytes, and the transcode replaces what it cannot read. Control
+      # characters (a NUL out of a base64 body, an escape sequence) become
+      # spaces: a preview is one line of text for a list view.
       def preview(part)
         target = first_text_part(part)
         return "" unless target
@@ -434,7 +468,7 @@ module MailOnRails
         text = decode_transfer_encoding(target, PREVIEW_SOURCE_BYTES)
         text = text.gsub(/<[^>]*>/n, " ") if target.subtype == "html"
         text = to_utf8(text, target.params["charset"] || "US-ASCII")
-        text = text.gsub(/\s+/, " ").strip[0, PREVIEW_MAX_CHARS]
+        text = text.gsub(/[[:cntrl:]\s]+/, " ").strip[0, PREVIEW_MAX_CHARS]
         text = text[0..-2] while text.bytesize > PREVIEW_MAX_OCTETS
         text
       end
@@ -487,8 +521,15 @@ module MailOnRails
         str.nil? ? "NIL" : quote(str)
       end
 
+      # A quoted string, or a literal for what a quoted string cannot
+      # hold. NUL is dropped: neither form may carry one (RFC 3501
+      # section 9: QUOTED-CHAR and CHAR8 both exclude it), and every
+      # string that comes through here is header text or a name, never
+      # message bytes. Deleted as bytes: the value may be in any
+      # encoding, valid or not.
       def quote(str)
         str = str.to_s
+        str = str.b.delete("\0").force_encoding(str.encoding) if str.include?("\0")
         if str.match?(/[\r\n]/) || !str.ascii_only? || str.bytesize > 512
           literal(str)
         else

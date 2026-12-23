@@ -44,10 +44,31 @@ class ImapIdleReasonTest < Minitest::Test
     @@tls_material ||= TLS.generate_self_signed
   end
 
-  def start_server(tls: :none)
+  # The server hands a session only the listener keys it knows, so the
+  # session's bounds are shortened where they are defined.
+  def with_bound(name, seconds)
+    server = MailOnRails::ImapServer
+    old = server.const_get(name)
+    server.send(:remove_const, name)
+    server.const_set(name, seconds)
+    @cleanup << lambda {
+      server.send(:remove_const, name)
+      server.const_set(name, old)
+    }
+  end
+
+  # True when the server closes its end before the client's timeout (a
+  # TLS peer sees the unannounced close as an error).
+  def server_hung_up?(socket)
+    socket.gets("\r\n").nil?
+  rescue OpenSSL::SSL::SSLError, Errno::ECONNRESET, EOFError
+    true
+  end
+
+  def start_server(tls: :none, **bounds)
     listener = TCPServer.new("127.0.0.1", 0)
     @cleanup << -> { listener.close rescue nil }
-    spec = { host: "127.0.0.1", port: listener.addr[1], tls: tls, tcp_server: listener }
+    spec = { host: "127.0.0.1", port: listener.addr[1], tls: tls, tcp_server: listener, **bounds }
     @server = MailOnRails::ImapServer.new(@store, [ spec ], tls_material)
     thread = Thread.new { @server.run }
     @cleanup << -> { thread.kill }
@@ -121,6 +142,82 @@ class ImapIdleReasonTest < Minitest::Test
       assert_match(/\Aa1 NO/, command(ssl, "a1 LOGIN #{EMAIL} wrong-password"))
       ssl
     }.key?(:idle)
+  end
+
+  # Audit 2026-12-22 M6: "trying counts" had a hole. One refused LOGIN
+  # and then silence held a slot until the pre-auth deadline, counted by
+  # no automatic ban; ten addresses held every slot that way.
+  def test_a_refused_login_that_then_holds_the_connection_to_the_deadline_is_reported
+    with_bound(:PREAUTH_DEADLINE, 0.4)
+    info = closed_after(tls: :starttls) { |client|
+      assert_match(/PRIVACYREQUIRED/, command(client, "a1 LOGIN #{EMAIL} #{PASSWORD}"))
+      assert server_hung_up?(client), "the deadline ends the session"
+      nil
+    }
+
+    assert_equal "held_after_login_attempt", info[:idle]
+  end
+
+  def test_a_refused_login_held_to_the_read_timeout_is_reported
+    with_bound(:PREAUTH_TIMEOUT, 0.3)
+    info = closed_after(tls: :starttls) { |client|
+      assert_match(/PRIVACYREQUIRED/, command(client, "a1 AUTHENTICATE PLAIN"))
+      assert server_hung_up?(client)
+      nil
+    }
+
+    assert_equal "held_after_login_attempt", info[:idle]
+  end
+
+  def test_a_refused_login_held_until_the_starttls_handshake_times_out_is_reported
+    info = closed_after(tls: :starttls, handshake_timeout: 0.3) { |client|
+      assert_match(/PRIVACYREQUIRED/, command(client, "a1 LOGIN #{EMAIL} #{PASSWORD}"))
+      assert_match(/\Aa2 OK/, command(client, "a2 STARTTLS"))
+      assert server_hung_up?(client)
+      nil
+    }
+
+    assert_equal "held_after_login_attempt", info[:idle]
+  end
+
+  def test_a_refused_login_held_until_the_reaper_is_reported
+    info = closed_after(tls: :starttls) { |client|
+      assert_match(/PRIVACYREQUIRED/, command(client, "a1 LOGIN #{EMAIL} #{PASSWORD}"))
+      # What the lifetime reaper does to a connection past its bound.
+      socket, conn = @server.instance_variable_get(:@sessions).first
+      conn.ended_by = :reaper
+      socket.close
+      nil
+    }
+
+    assert_equal "held_after_login_attempt", info[:idle]
+  end
+
+  # The store ruled on it: that session is auth_auto_ban's, however it ends.
+  def test_a_failed_login_held_to_the_deadline_still_belongs_to_auth_auto_ban
+    with_bound(:PREAUTH_DEADLINE, 0.6)
+    refute closed_after(tls: :starttls) { |client|
+      ssl = upgrade(client)
+      assert_match(/\Aa1 NO/, command(ssl, "a1 LOGIN #{EMAIL} wrong-password"))
+      assert server_hung_up?(ssl)
+      ssl
+    }.key?(:idle)
+  end
+
+  def test_a_scram_exchange_held_to_the_deadline_is_a_failed_login_not_an_idle_connection
+    failures = []
+    @store.define_singleton_method(:record_auth_failure) { |email, **| failures << email; {} }
+    with_bound(:PREAUTH_DEADLINE, 0.6)
+    info = closed_after(tls: :starttls) { |client|
+      ssl = upgrade(client)
+      first = [ "n,,n=#{EMAIL},r=clientnonce" ].pack("m0")
+      assert_match(/\A\+ \S/, command(ssl, "a1 AUTHENTICATE SCRAM-SHA-256 #{first}"))
+      assert server_hung_up?(ssl)
+      ssl
+    }
+
+    refute info.key?(:idle)
+    assert_equal [ EMAIL ], failures
   end
 
   def test_a_login_refused_for_want_of_tls_is_still_an_attempt

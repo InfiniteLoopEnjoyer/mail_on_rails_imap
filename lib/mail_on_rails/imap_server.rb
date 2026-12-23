@@ -91,10 +91,18 @@ module MailOnRails
     MAX_LIST_WILDCARDS = 16
     # Keyword flags are atoms (RFC 3501 §9): 7-bit printable, none of the
     # atom-specials, and short; they are echoed in FETCH responses.
-    # MAX_KEYWORDS bounds one command's flag list and, since +FLAGS
-    # accumulates, what a single message may carry in total.
     MAX_KEYWORD_BYTES = 255
-    MAX_KEYWORDS = 128
+    # What one message may carry in keywords, in number and in bytes all
+    # together: the model's own bounds (EmailMessage::MAX_KEYWORDS and
+    # MAX_KEYWORD_BYTES in the core gem, which validates every writer;
+    # this file loads without it, and the store suite checks the two
+    # pairs agree). The count alone used to be 128, which at 255 bytes
+    # each was 32 KiB of flags a message - held by every session that
+    # selects the mailbox and re-read at every poll. Real keywords
+    # ($Forwarded, $MDNSent, NonJunk, $label1) are a handful of short
+    # words. System flags do not count.
+    MAX_KEYWORDS = 32
+    MAX_MESSAGE_KEYWORD_BYTES = 1024
     # Mailboxes per account. Every LIST walks them all and CREATE a/b/c
     # makes each level; heavy real accounts have a few hundred folders.
     MAX_MAILBOXES = 1000
@@ -111,6 +119,33 @@ module MailOnRails
     # counts). Mail clients send a handful; a search built from a user's
     # filter rules, a few dozen. Each key is evaluated per message.
     MAX_SEARCH_KEYS = 128
+    # ...and of those, the distinct keys the store answers (TEXT, BODY,
+    # FROM/TO/SUBJECT, sizes, dates, ids). Each is a database query of
+    # its own, bounded in time by the store but not free: a command of
+    # 128 different BODY words was 128 scans (audit 2026-12-22 M13). A
+    # client's search box sends one to four such keys; a repeated key
+    # still counts once.
+    MAX_SEARCH_STORE_KEYS = 16
+    # ...and the distinct keys answered from the raw message (HEADER
+    # <field>, CC/BCC, SENT*, punctuation-only TEXT/BODY). Each is
+    # evaluated against every message's bytes, so the work is keys times
+    # the MAX_SEARCH_RAW_BYTES budget; a message is parsed once for all
+    # of them, so a key costs a comparison, not a parse, and
+    # MAX_SEARCH_SECONDS bounds the whole pass. Sized for the chains
+    # clients do send: a few dozen OR HEADER Message-ID terms to find a
+    # set of messages by id.
+    MAX_SEARCH_RAW_KEYS = 64
+    # Wall-clock time one SEARCH/SORT/THREAD may spend on its messages,
+    # checked as each is evaluated; past it the command fails with NO
+    # [LIMIT]. The work runs on this process's one interpreter lock, so
+    # a long search is every other session's latency. Ten seconds is far
+    # beyond a search of an ordinary mailbox on the raw path (megabytes
+    # a second) and bounds what the other budgets leave.
+    MAX_SEARCH_SECONDS = 10
+    # A SEARCH string argument (a header name or value, a TEXT/BODY
+    # phrase, an object id). Nobody types a kilobyte into a search box;
+    # a megabyte literal here reached the database's query parser.
+    MAX_SEARCH_STRING_BYTES = 1024
     # Ancestor-walk steps one THREAD=REFERENCES may spend on loop checks.
     # A mailbox of ordinary conversations costs a few steps per message;
     # only References chains crafted to build one very deep placeholder
@@ -292,6 +327,11 @@ module MailOnRails
       # answering whether this peer's IP is currently locked out.
       attr_writer :on_auth_failure, :auth_locked
 
+      # Set by Server before it asks idle_reason about a connection its
+      # lifetime reaper closed: from in here a reaped socket looks like a
+      # dropped one.
+      attr_writer :reaped
+
       # Concurrent authenticated sessions per account, shared by every
       # session in the process (all listeners). The per-IP caps are blind
       # to one stolen password worked from many addresses, each under its
@@ -350,7 +390,23 @@ module MailOnRails
         # How far the session got, for idle_reason.
         @commands_seen = 0
         @auth_tried = false
+        # True once the store has ruled on a login (see auth_adjudicated!).
+        @auth_adjudicated = false
+        # True when one of the server's own bounds ended the session: the
+        # read timeout, the STARTTLS handshake timeout, the pre-auth
+        # deadline, or (@reaped) the lifetime reaper.
+        @held = false
+        @reaped = false
         @preauth_commands = 0
+        # [user, creds] of a SCRAM exchange between the server-first
+        # message and its verdict (see report_abandoned_scram).
+        @scram_pending = nil
+        # When the armed deadline (arm_deadline) falls due, monotonic.
+        @deadline_at = nil
+        # Set by an AUTHENTICATE that was answered without a continuation
+        # (see stray_sasl_response?), and by sasl_challenge when one went out.
+        @auth_refused = false
+        @auth_challenged = false
       end
 
       # Honeypot hooks (Netserv::HoneypotSession). IMAP carries no HELO.
@@ -404,8 +460,19 @@ module MailOnRails
       # auth_auto_ban's business, a honeypot hit protocol_auto_ban's. What
       # is left is the connection that read the greeting, or CAPABILITY,
       # perhaps the certificate, and went away.
+      #
+      # One exception to "trying counts" (audit 2026-12-22 M6): a login
+      # command the store never ruled on - LOGIN before TLS is the usual
+      # one, refused without a lookup - followed by sitting on the
+      # connection until a bound of ours ended it. That cost one line and
+      # no crypto, was nobody's ban to count, and a hundred of them held
+      # every slot of the listener for the two minutes of the pre-auth
+      # deadline, again and again. The peer that tries and then leaves is
+      # still not idle. (The rule is the store contract's, under
+      # record_closed_connection.)
       def idle_reason
-        return nil if honeypot_fired? || @account_id || @auth_tried
+        return nil if honeypot_fired? || @account_id || @auth_adjudicated
+        return (@held || @reaped ? "held_after_login_attempt" : nil) if @auth_tried
 
         @commands_seen.zero? ? "silent" : "no_auth"
       end
@@ -445,6 +512,7 @@ module MailOnRails
         # connection is cheap; silence would hide a client that never got
         # a reply it was waiting for.
         @close_reason = "timeout"
+        @held = true
         @store.log(:info, "IMAP session idle timeout#{@username && " for #{@username}"} (#{peer_ip})")
       rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
         # The peer vanished mid-session. Routine for mobile clients, so
@@ -460,6 +528,7 @@ module MailOnRails
         @store.log(:error, "IMAP session error: #{e.class}: #{e.message} #{e.backtrace&.first}")
       ensure
         self.class.deadlines.disarm(self)
+        scram_abandoned_at_close
         release_account_session
         begin
           @socket.close
@@ -479,10 +548,12 @@ module MailOnRails
       # One deadline per session; arming again replaces it.
       def arm_deadline(seconds, reason, &still_due)
         at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+        @deadline_at = at
         self.class.deadlines.arm(self, at) do
           next unless still_due.call
 
           @close_reason ||= reason
+          @held = true
           @store.log(:info, "IMAP closing connection: #{reason.tr("_", " ")} of #{seconds}s passed" \
                             "#{@username && " for #{@username}"} (#{peer_ip})")
           io_for(@socket).close
@@ -515,6 +586,15 @@ module MailOnRails
 
       def handshake_timeout
         @spec[:handshake_timeout] || Netserv::Server::HANDSHAKE_TIMEOUT
+      end
+
+      # What a STARTTLS handshake may take in all: the handshake
+      # allowance, or what is left of the pre-auth deadline when that is
+      # less (STARTTLS only happens before authentication, so that
+      # deadline is always the one armed).
+      def starttls_timeout
+        left = @deadline_at && @deadline_at - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        [ [ handshake_timeout, left ].compact.min, 0 ].max
       end
 
       # -- transport ---------------------------------------------------------
@@ -584,7 +664,7 @@ module MailOnRails
             # hang up instead - nothing legitimate is lost, no real
             # client sends large literals before authenticating.
             if !@account_id && non_sync
-              tagged parts.first.split(" ", 2).first.to_s, "NO [TOOBIG] literal too large before authentication"
+              tagged echo_token(parts.first.split(" ", 2).first), "NO [TOOBIG] literal too large before authentication"
               untagged "BYE Goodbye"
               return nil
             end
@@ -596,6 +676,12 @@ module MailOnRails
           # the credentials in cleartext first; withhold it and refuse
           # now, before the client has sent them.
           return refuse_cleartext_literal(parts.first) if tls_required? && !non_sync
+          # A command whose grammar has no string in it takes no literal
+          # either: "NOOP {30000000+}" was read into memory in full
+          # before the BAD.
+          if literal_count == 1 && literal_free_command?(line)
+            return refuse_literal(line, size, non_sync: non_sync, reply: "BAD Command takes no literal")
+          end
 
           @socket.write("+ OK\r\n") unless m[2] # synchronizing literal
           data = read_exact(size)
@@ -654,8 +740,8 @@ module MailOnRails
       # command) must be drained and discarded before the next command.
       # Returns :refused so read_command's loop moves on to the next
       # command, or nil at EOF.
-      def refuse_literal(first_line, size, non_sync:)
-        tag = first_line.split(" ", 2).first
+      def refuse_literal(first_line, size, non_sync:, reply: "NO [TOOBIG] literal too large")
+        tag = echo_token(first_line.split(" ", 2).first)
         while non_sync
           return nil unless discard_exact(size)
 
@@ -673,8 +759,16 @@ module MailOnRails
         # authentication it spends error budget; afterwards it is a user
         # attaching too large a file, not a protocol error.
         @protocol_errors += 1 unless @account_id
-        tagged tag, "NO [TOOBIG] literal too large"
+        tagged tag, reply
         :refused
+      end
+
+      # Commands with no string argument anywhere in their grammar.
+      LITERAL_FREE_COMMANDS = %w[CAPABILITY NOOP LOGOUT STARTTLS CHECK CLOSE UNSELECT EXPUNGE IDLE NAMESPACE].freeze
+
+      def literal_free_command?(first_line)
+        name = first_line[/\A\S+ +(?:UID +)?([A-Za-z]+)[ {]/i, 1]
+        !name.nil? && LITERAL_FREE_COMMANDS.include?(name.upcase)
       end
 
       def discard_exact(size)
@@ -802,6 +896,14 @@ module MailOnRails
         end
       end
 
+      # True for the one line after an AUTHENTICATE that got no
+      # continuation, when that line is nothing but base64.
+      def stray_sasl_response?(raw)
+        expected = @auth_refused
+        @auth_refused = false
+        expected && raw.match?(%r{\A[A-Za-z0-9+/]+={0,2}\z})
+      end
+
       # One raw line, lexed and redacted (handle redacts the tokens it
       # already has).
       def redact_imap(line)
@@ -825,6 +927,11 @@ module MailOnRails
         lexer = Lexer.new(parts, max_tokens: @account_id ? MAX_COMMAND_TOKENS : MAX_PREAUTH_COMMAND_TOKENS)
         tokens = lexer.tokens
         redacted = redact_command(raw, tokens, lexer.error.nil?)
+        # A client that sends its SASL response without waiting for the
+        # continuation - after an AUTHENTICATE that was refused outright -
+        # has just put a credential on what the server reads as a command
+        # line. No command is one unbroken run of base64.
+        redacted = "[redacted: base64 after a refused AUTHENTICATE]" if stray_sasl_response?(raw)
         honeypot_transcript.inbound(redacted)
         trace("<=", redacted)
         # Exploit-probe payloads, foreign protocols (HTTP at a mail port, a
@@ -899,7 +1006,9 @@ module MailOnRails
 
         case name
         when "CAPABILITY"   then capability(tag)
-        when "NOOP", "CHECK" then resync; tagged tag, "OK #{name} completed"
+        when "NOOP", "CHECK"
+          resync
+          tagged tag, "OK #{name} completed" unless @logout
         when "LOGOUT"       then untagged "BYE Logging out"; tagged tag, "OK LOGOUT completed"; @logout = true
         when "ID"           then id(tag)
         when "LOGIN"        then login(tag, args)
@@ -966,6 +1075,7 @@ module MailOnRails
         when :overquota then "[OVERQUOTA] "
         when :unavailable then "[UNAVAILABLE] "
         when :cannot then "[CANNOT] "
+        when :limit then "[LIMIT] "
         else ""
         end
       end
@@ -993,9 +1103,11 @@ module MailOnRails
         # The handshake runs under the accept-side HANDSHAKE_TIMEOUT (the
         # implicit-TLS listener's bound), not the session's: a peer that
         # sends STARTTLS and then nothing must not hold the thread for the
-        # inactivity timeout.
+        # inactivity timeout. The bound is on the whole handshake (a
+        # socket timeout alone is reset by every byte of a trickled
+        # ClientHello) and never reaches past the pre-auth deadline.
         set_timeout(handshake_timeout)
-        @socket = Netserv::Tls.accept(io_for(@socket), @tls_ctx)
+        @socket = Netserv::Tls.accept(io_for(@socket), @tls_ctx, timeout: starttls_timeout)
         # A fresh reader for the TLS side (it holds no cleartext: on a
         # plain socket the bounded reader buffers nothing of its own).
         @reader = Netserv::BoundedReader.new(@socket)
@@ -1038,6 +1150,13 @@ module MailOnRails
 
       def authenticate(tag, args)
         @auth_tried = true # before any refusal: see idle_reason
+        @auth_challenged = false
+        run_authenticate(tag, args)
+      ensure
+        @auth_refused = !@auth_challenged
+      end
+
+      def run_authenticate(tag, args)
         return tagged(tag, "NO [PRIVACYREQUIRED] STARTTLS required before AUTHENTICATE") if tls_required?
         return if reject_reauth(tag, "AUTHENTICATE")
 
@@ -1077,6 +1196,7 @@ module MailOnRails
         # client reply carries a credential proof - both are verifier material,
         # so the transcript keeps only placeholders (a "*" cancel is recorded).
         honeypot_transcript.outbound("+ [redacted]")
+        @auth_challenged = true
         @socket.write("+ #{data}\r\n")
         line = read_line
         yield unless line
@@ -1094,7 +1214,10 @@ module MailOnRails
       # authenticate_scram) that the throttle never sees - it only trips on
       # *recorded* failures. Counting the cancel here caps the loop at
       # MAX_AUTH_ATTEMPTS and hangs the connection up like a real failure.
+      # A SCRAM exchange cancelled after its challenge is a failed login
+      # besides (report_abandoned_scram).
       def cancel_auth(tag)
+        report_abandoned_scram("cancelled")
         @auth_attempts += 1
         tagged tag, "BAD Authentication cancelled"
         disconnect_if_attempts_exhausted
@@ -1150,7 +1273,14 @@ module MailOnRails
 
         nonce = cnonce + SecureRandom.alphanumeric(24)
         server_first = "r=#{nonce},s=#{creds[:salt_base64]},i=#{creds[:iterations]}"
+        # From here until a verdict the exchange is pending: the peer
+        # holds the salt and iteration count, and the store holds a
+        # reservation nobody has accounted for yet.
+        @scram_pending = [ user, creds ]
         reply = sasl_challenge(tag, [ server_first ].pack("m0")) { return } or return
+        # Whatever this line holds, a verdict follows it: a proof that
+        # verifies, or scram_failure for anything else.
+        @scram_pending = nil
 
         # By now the store has looked the account up and the salt has
         # gone out: an undecodable reply ends a real attempt, and is
@@ -1206,12 +1336,56 @@ module MailOnRails
       # +creds+ carries the reservation when the lookup counted this
       # exchange up front; the store then logs it without counting twice.
       def scram_failure(tag, user, creds = nil, reply: nil)
+        record_scram_failure(user, creds)
+        auth_failure(tag, user, reply: reply)
+      end
+
+      def record_scram_failure(user, creds)
+        auth_adjudicated!
         if (reservation = creds && creds[:reservation])
           @store.record_auth_failure(user.to_s, ip: throttle_ip, reservation: reservation)
         else
           @store.record_auth_failure(user.to_s, ip: throttle_ip)
         end
-        auth_failure(tag, user, reply: reply)
+      end
+
+      # The exchange got as far as server-first and no verdict followed:
+      # the client sent "*", or the connection ended (audit 2026-12-22
+      # M7). Until this was reported the lookup's reservation stayed
+      # counted with no audit row and no auth_auto_ban behind it - a
+      # wrong PLAIN password cost the guesser its address, and this cost
+      # nothing. Reported exactly once (the store keeps no state about
+      # the reservation, so the pending pair is dropped first) and
+      # counted like a wrong proof. True when there was something to
+      # report.
+      def report_abandoned_scram(how)
+        return false unless (pending = @scram_pending)
+
+        @scram_pending = nil
+        user, creds = pending
+        record_scram_failure(user, creds)
+        @on_auth_failure&.call
+        @store.log(:warn, "IMAP auth failed for #{log_user(user)}: SCRAM exchange #{how} " \
+                          "after the challenge (#{peer_ip})")
+        true
+      end
+
+      # The teardown half, from run's ensure: EOF, a timeout, or a bound
+      # closing the socket with the exchange still open. An attempt for
+      # the transcript's sake (capture_reason); never raises into the
+      # close.
+      def scram_abandoned_at_close
+        @auth_attempts += 1 if report_abandoned_scram("abandoned")
+      rescue StandardError => e
+        @store.log(:error, "IMAP abandoned SCRAM exchange not recorded: #{e.class}: #{e.message}")
+      end
+
+      # The store has given a verdict on a login from this session: an
+      # authenticate result, or a failure or success this session
+      # reported. Such a session is the auth accounting's business, never
+      # the idle accounting's (see idle_reason).
+      def auth_adjudicated!
+        @auth_adjudicated = true
       end
 
       # The verifier lookup, counted as a failed attempt before any
@@ -1232,6 +1406,7 @@ module MailOnRails
       def scram_verified(creds)
         return unless creds[:reservation]
 
+        auth_adjudicated!
         @store.record_auth_success(creds[:email], reservation: creds[:reservation])
       end
 
@@ -1304,6 +1479,7 @@ module MailOnRails
         return if ip_lockout_refusal(tag, verb, user)
 
         result = @store.authenticate(user.to_s, pass.to_s, ip: throttle_ip)
+        auth_adjudicated! unless result[:error]
         if result[:account_id]
           return if account_session_refusal(tag, result[:account_id], result[:email])
 
@@ -1451,7 +1627,7 @@ module MailOnRails
         end
 
         ref, pattern = args.shift(2)
-        return tagged(tag, "BAD #{verb} expects 2 arguments") if pattern.nil?
+        return tagged(tag, "BAD #{verb} expects 2 arguments") unless ref.is_a?(String) && pattern.is_a?(String)
 
         status_items = nil
         if args.first.is_a?(String) && args.first.casecmp?("RETURN")
@@ -1467,6 +1643,9 @@ module MailOnRails
           full = ref.to_s + pattern
           return tagged(tag, "BAD #{verb} pattern too long") if full.bytesize > MAX_LIST_PATTERN_BYTES
           return tagged(tag, "BAD #{verb} pattern has too many wildcards") if full.count("*%") > MAX_LIST_WILDCARDS
+          # As for any mailbox name (mailbox_name_arg): 8-bit bytes, sent
+          # as a literal, cannot be compared with a decoded folder name.
+          return tagged(tag, "BAD #{verb} pattern must be 7-bit (modified UTF-7)") unless full.ascii_only?
 
           regex = wildcard_regex(Imap::Utf7.decode(full))
           names = mailbox_names
@@ -1624,7 +1803,9 @@ module MailOnRails
       # and answered with a fixed temporary failure.
       # :cannot is the store declining a mailbox name on rules of its own
       # (answered like the names the session declines itself).
-      KNOWN_STORE_CODES = %i[notfound exists overquota infected unavailable cannot].freeze
+      # :limit is the store holding a write to a bound of its own (the
+      # keywords one message may carry).
+      KNOWN_STORE_CODES = %i[notfound exists overquota infected unavailable cannot limit].freeze
 
       def store_failure(tag, verb, result, codes = {})
         unless KNOWN_STORE_CODES.include?(result[:code])
@@ -2413,8 +2594,6 @@ module MailOnRails
       # keyword that isn't an atom: flags may arrive as literals, so any
       # byte can show up here, and they are echoed in FETCH responses.
       def parse_flag_list(raw)
-        return nil if raw.length > MAX_KEYWORDS
-
         flags = raw.map { |f| CANONICAL_FLAGS.fetch(f.downcase, f) }
         return nil unless flags.all? { |f| CANONICAL_FLAGS.value?(f) || valid_keyword?(f) }
 
@@ -2428,12 +2607,29 @@ module MailOnRails
           flag.match?(/\A[\x21-\x7e]+\z/) && !flag.match?(/[(){%*"\\\]]/)
       end
 
+      # [number of keywords, their bytes together] in a flag list; system
+      # flags are not keywords.
+      def keyword_load(flags)
+        keywords = flags.reject { |f| f.start_with?("\\") }
+        [ keywords.length, keywords.sum(&:bytesize) ]
+      end
+
+      # True when the list holds more keywords than one message may carry.
+      def keywords_over_limit?(flags)
+        count, bytes = keyword_load(flags)
+        count > MAX_KEYWORDS || bytes > MAX_MESSAGE_KEYWORD_BYTES
+      end
+
       def store(tag, args, uid_mode)
         set = args.shift
         unchangedsince = nil
         # RFC 7162: store-modifier group precedes the item, e.g.
         # STORE 1:* (UNCHANGEDSINCE 620162338) +FLAGS.SILENT (\Deleted)
         if args.first == :lparen && args[1].is_a?(String) && args[1].casecmp?("UNCHANGEDSINCE")
+          unless args[2].is_a?(String) && args[2].match?(/\A\d+\z/) && args[3] == :rparen
+            return tagged(tag, "BAD UNCHANGEDSINCE expects a mod-sequence")
+          end
+
           unchangedsince = args[2].to_i
           args.shift(4)
           @condstore = true
@@ -2456,11 +2652,20 @@ module MailOnRails
         return tagged(tag, "BAD Invalid flag list") if flags.nil?
 
         flags = flags.reject { |f| f == "\\Recent" }
+        # Removing names any number of keywords; setting or adding may
+        # not name more than a message can hold.
+        if mode != "-" && keywords_over_limit?(flags)
+          return tagged(tag, "NO [LIMIT] STORE failed: too many keywords on a message")
+        end
 
         wanted = resolve_set(set, uid_mode)
         failed = []
         if unchangedsince
-          wanted, failed = wanted.partition { |_seq, uid| (@modseqs[uid] || 1) <= unchangedsince }
+          # Against the store's mod-sequences, not only this session's
+          # snapshot: a change another session made since the last
+          # resync is exactly what UNCHANGEDSINCE exists to catch.
+          current = current_modseqs(wanted.map(&:last))
+          wanted, failed = wanted.partition { |_seq, uid| (current[uid] || @modseqs[uid] || 1) <= unchangedsince }
         end
         return tagged(tag, store_completion(failed, uid_mode)) if wanted.empty?
         if mode == "+" && wanted.any? { |_seq, uid| keyword_overflow?(@flags[uid] || [], flags) }
@@ -2468,6 +2673,10 @@ module MailOnRails
         end
 
         result = @store.store_flags(@selected[:mailbox_id], wanted.map(&:last), mode, flags)
+        # The store's own check: the snapshot this session judged by was
+        # stale (another session added keywords in between).
+        return tagged(tag, "NO [LIMIT] STORE failed: too many keywords on a message") if result[:code] == :limit
+
         updated = {}
         (result[:messages] || []).each do |uid, new_flags, modseq|
           updated[uid] = new_flags
@@ -2488,19 +2697,27 @@ module MailOnRails
         tagged tag, store_completion(failed, uid_mode)
       end
 
-      # True when adding +flags+ to a message carrying +current+ would
-      # leave it with more than MAX_KEYWORDS keywords. One command's list
-      # is capped by parse_flag_list, but +FLAGS accumulates: forty
-      # commands used to hang five thousand keywords on one message, all
-      # of them re-sent in every FETCH FLAGS and every snapshot. System
-      # flags don't count, so a message at the cap can still be marked
-      # seen or deleted.
-      def keyword_overflow?(current, flags)
-        return false if current.length + flags.length <= MAX_KEYWORDS
+      # uid => mod-sequence as the store has it now, read in metadata
+      # batches (no message bytes).
+      def current_modseqs(uids)
+        uids.each_slice(FETCH_META_BATCH).each_with_object({}) do |slice, found|
+          fetch_messages(slice, false).each { |uid, msg| found[uid] = msg[:modseq] if msg[:modseq] }
+        end
+      end
 
-        keywords = ->(list) { list.reject { |f| f.start_with?("\\") }.uniq(&:downcase).length }
-        after = keywords.call(current + flags)
-        after > MAX_KEYWORDS && after > keywords.call(current)
+      # True when adding +flags+ to a message carrying +current+ would
+      # leave it with more keywords than a message may hold (MAX_KEYWORDS,
+      # MAX_MESSAGE_KEYWORD_BYTES). One command's list is capped in store,
+      # but +FLAGS accumulates: forty commands used to hang five thousand
+      # keywords on one message, all of them re-sent in every FETCH FLAGS
+      # and every snapshot. System flags don't count, so a message at the
+      # cap - or one that was over it before the cap existed - can still
+      # be marked seen or deleted; only growing its keywords is refused.
+      def keyword_overflow?(current, flags)
+        added = flags.reject { |f| f.start_with?("\\") || current.any? { |c| c.casecmp?(f) } }
+        return false if added.empty?
+
+        keywords_over_limit?(current + added)
       end
 
       # RFC 7162: messages skipped by UNCHANGEDSINCE are reported in a
@@ -2634,7 +2851,10 @@ module MailOnRails
         # Sort values are extracted per batch; raw bytes never accumulate.
         keyed = []
         each_fetched(hits, need_raw, budget: need_raw ? search_raw_budget : nil) do |batch, messages|
-          batch.each { |seq, uid| (msg = messages[uid]) && keyed << [ seq, uid, sort_values(msg, criteria) ] }
+          batch.each do |seq, uid|
+            check_search_deadline
+            (msg = messages[uid]) && keyed << [ seq, uid, sort_values(msg, criteria) ]
+          end
         end
         sorted = keyed.sort do |a, b|
           order = 0
@@ -2770,7 +2990,10 @@ module MailOnRails
         # never accumulate.
         entries = []
         each_fetched(hits, true, budget: search_raw_budget) do |batch, messages|
-          batch.each { |seq, uid| (msg = messages[uid]) && entries << thread_entry(seq, uid, msg, uid_mode) }
+          batch.each do |seq, uid|
+            check_search_deadline
+            (msg = messages[uid]) && entries << thread_entry(seq, uid, msg, uid_mode)
+          end
         end
 
         threads = algorithm == "REFERENCES" ? references_threads(entries) : ordered_subject_threads(entries)
@@ -3066,6 +3289,9 @@ module MailOnRails
       # SearchSyntaxError on bad keys, SearchLimitError past the budget.
       def search_hits(criteria, uid_mode)
         @search_key_count = 0
+        @search_store_keys = 0
+        @search_raw_keys = 0
+        @search_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + MAX_SEARCH_SECONDS
         @search_memo = {}
         matchers = []
         matchers << parse_search_key(criteria, uid_mode) until criteria.empty?
@@ -3098,11 +3324,25 @@ module MailOnRails
 
       # The uids a store-answered key matches, fetched when the first
       # message is tested against it and shared by every repeat of the key.
+      # A command may hold MAX_SEARCH_STORE_KEYS different ones.
       def pushdown_uids(*key, &query)
         search_memo(:pushdown, *key) do
+          @search_store_keys += 1
+          raise SearchLimitError, "Too many search keys" if @search_store_keys > MAX_SEARCH_STORE_KEYS
+
           loaded = nil
-          -> { loaded ||= (query.call[:uids] || []).to_set }
+          -> { loaded ||= pushdown_result(query.call) }
         end
+      end
+
+      # A store search that fails matches nothing, same as a failed fetch
+      # in search_hits - except the one the store gave up on for taking
+      # too long (code :limit), which fails the command: "no messages" is
+      # not what the search found.
+      def pushdown_result(result)
+        raise SearchLimitError, "Search took too long, narrow the criteria" if result[:code] == :limit
+
+        (result[:uids] || []).to_set
       end
 
       # A sequence-set search key as merged ranges (see parse_ranges) - a
@@ -3119,11 +3359,68 @@ module MailOnRails
         survivors = []
         each_fetched(pairs, need_raw, budget: need_raw ? search_raw_budget : nil) do |batch, messages|
           batch.each do |seq, uid|
-            msg = messages[uid]
-            survivors << [ seq, uid ] if msg && keys.all? { |k| k.call(seq, msg) }
+            check_search_deadline
+            msg = messages[uid] or next
+            survivors << [ seq, uid ] if keys.all? { |k| k.call(seq, msg) }
+            # What the keys read off this message (see parsed_for_search)
+            # is theirs to share and nobody's to keep.
+            msg.delete(:search)
           end
         end
         survivors
+      end
+
+      # See MAX_SEARCH_SECONDS. SORT and THREAD call it for their own
+      # pass over the matches too.
+      def check_search_deadline
+        return unless @search_deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) > @search_deadline
+
+        raise SearchLimitError, "Search took too long, narrow the criteria"
+      end
+
+      # One message's parse, shared by every raw-level key of the
+      # command: each key used to split and parse the header (or
+      # downcase the whole message) again for itself, so the work was
+      # keys times bytes - 64 HEADER keys over 8 MiB of headers took 25 s
+      # (audit 2026-12-22 L30). Kept on the fetched message for as long
+      # as the keys are looking at it (filter_fetched drops it).
+      def parsed_for_search(msg)
+        msg[:search] ||= {}
+      end
+
+      def search_split(msg)
+        parsed_for_search(msg)[:split] ||= Imap::Mime.split_header(msg[:raw].to_s)
+      end
+
+      def search_headers(msg)
+        parsed_for_search(msg)[:headers] ||= Imap::Mime.parse_headers(search_split(msg)[0])
+      end
+
+      # The named header's values, downcased once.
+      def search_header_values(msg, name)
+        values = parsed_for_search(msg)[:header_values] ||= {}
+        values[name] ||= search_headers(msg)[name].to_a.map(&:downcase)
+      end
+
+      # The downcased text a TEXT ("text") or BODY ("body") substring
+      # key searches.
+      def search_haystack(msg, scope)
+        parsed_for_search(msg)[scope] ||= (scope == "body" ? search_split(msg)[1] : msg[:raw].to_s).downcase
+      end
+
+      # The Date header as a Date, nil when it has none that parses.
+      def search_sent_day(msg)
+        parsed = parsed_for_search(msg)
+        return parsed[:sent_day] if parsed.key?(:sent_day)
+
+        value = search_headers(msg)["date"]&.first
+        # StandardError: Date.parse raises RangeError too, and one
+        # message's hostile header must not fail the mailbox's search.
+        parsed[:sent_day] = begin
+          value && Date.parse(value)
+        rescue StandardError
+          nil
+        end
       end
 
       # RFC 5182: SAVE stores the matched UIDs as the "$" variable. When
@@ -3215,8 +3512,8 @@ module MailOnRails
         when "UNSEEN"     then negate(flag_key("\\Seen"))
         when "RECENT", "NEW" then snapshot_key { |_seq, _msg| false }
         when "OLD" then snapshot_key { |_seq, _msg| true }
-        when "KEYWORD" then flag_key(toks.shift.to_s)
-        when "UNKEYWORD" then negate(flag_key(toks.shift.to_s))
+        when "KEYWORD" then flag_key(search_string(toks))
+        when "UNKEYWORD" then negate(flag_key(search_string(toks)))
         when "NOT"
           key = parse_search_key(toks, uid_mode, depth + 1)
           raise SearchSyntaxError, "NOT expects a search key" if key.nil?
@@ -3237,34 +3534,34 @@ module MailOnRails
             ranges = search_ranges(set, true)
             snapshot_key { |_seq, msg| !ranges.nil? && ranges_cover?(ranges, msg[:uid]) }
           end
-        when "LARGER"  then column_key("size", (toks.shift.to_i + 1)..)
-        when "SMALLER" then column_key("size", (...toks.shift.to_i))
+        when "LARGER"  then column_key("size", (search_number(toks, "LARGER") + 1)..)
+        when "SMALLER" then column_key("size", (...search_number(toks, "SMALLER")))
         when "SINCE"  then date_key(toks.shift, :since)
         when "BEFORE" then date_key(toks.shift, :before)
         when "ON"     then date_key(toks.shift, :on)
-        when "SENTSINCE"  then sent_date_key(toks.shift) { |msg_day, day| msg_day >= day }
-        when "SENTBEFORE" then sent_date_key(toks.shift) { |msg_day, day| msg_day < day }
-        when "SENTON"     then sent_date_key(toks.shift) { |msg_day, day| msg_day == day }
+        when "SENTSINCE"  then sent_date_key(toks.shift, :since)
+        when "SENTBEFORE" then sent_date_key(toks.shift, :before)
+        when "SENTON"     then sent_date_key(toks.shift, :on)
         when "HEADER"
-          name = toks.shift.to_s
-          value = toks.shift.to_s
+          name = search_string(toks)
+          value = search_string(toks)
           header_key(name, value)
-        when "FROM"    then header_key("from", toks.shift.to_s)
-        when "TO"      then header_key("to", toks.shift.to_s)
-        when "CC"      then header_key("cc", toks.shift.to_s)
-        when "BCC"     then header_key("bcc", toks.shift.to_s)
-        when "SUBJECT" then header_key("subject", toks.shift.to_s)
-        when "TEXT" then content_key(toks.shift.to_s, "text")
+        when "FROM"    then header_key("from", search_string(toks))
+        when "TO"      then header_key("to", search_string(toks))
+        when "CC"      then header_key("cc", search_string(toks))
+        when "BCC"     then header_key("bcc", search_string(toks))
+        when "SUBJECT" then header_key("subject", search_string(toks))
+        when "TEXT" then content_key(search_string(toks), "text")
         when "BODY"
           # Unlike TEXT, BODY matches the body only, never the header.
-          content_key(toks.shift.to_s, "body")
+          content_key(search_string(toks), "body")
         when "OLDER"   then age_key(toks.shift, :older)
         when "YOUNGER" then age_key(toks.shift, :younger)
         when "SAVEDBEFORE" then saved_date_key(toks.shift, :before)
         when "SAVEDON"     then saved_date_key(toks.shift, :on)
         when "SAVEDSINCE"  then saved_date_key(toks.shift, :since)
-        when "EMAILID"  then column_key("email_id", toks.shift.to_s)
-        when "THREADID" then column_key("thread_id", toks.shift.to_s)
+        when "EMAILID"  then id_key("email_id", search_string(toks))
+        when "THREADID" then id_key("thread_id", search_string(toks))
         when "MODSEQ"
           # Optional entry-name/entry-type prefix ("/flags/\Seen" all) is
           # accepted and ignored - flags share one modseq per message here.
@@ -3293,8 +3590,45 @@ module MailOnRails
         SearchKey.new(LEVEL_META, fn)
       end
 
-      def raw_key(&fn)
-        SearchKey.new(LEVEL_RAW, fn)
+      # A key answered from the message's bytes, one per distinct +key+
+      # (a repeat shares it); a command may hold MAX_SEARCH_RAW_KEYS.
+      def raw_key(*key, &fn)
+        search_memo(:raw, *key) do
+          @search_raw_keys += 1
+          raise SearchLimitError, "Too many search keys" if @search_raw_keys > MAX_SEARCH_RAW_KEYS
+
+          SearchKey.new(LEVEL_RAW, fn)
+        end
+      end
+
+      # The next token as a search string: bounded (MAX_SEARCH_STRING_BYTES).
+      def search_string(toks)
+        value = toks.shift.to_s
+        raise SearchSyntaxError, "Search string too long" if value.bytesize > MAX_SEARCH_STRING_BYTES
+
+        value
+      end
+
+      # The next token as the number +key+ takes.
+      def search_number(toks, key)
+        value = toks.shift
+        raise SearchSyntaxError, "#{key} expects a number" unless value.is_a?(String) && value.match?(/\A\d{1,20}\z/)
+
+        value.to_i
+      end
+
+      # +value+ as the store is to see it - UTF-8 - or nil for one no
+      # store column can hold: a NUL, or bytes that are not UTF-8. Such a
+      # value matches nothing there, and sending it only made the
+      # database raise (and the error text, the whole value included,
+      # was logged).
+      def storable_string(value)
+        text = value.dup.force_encoding(Encoding::UTF_8)
+        text if text.valid_encoding? && !text.include?("\0")
+      end
+
+      def match_nothing
+        snapshot_key { |_seq, _msg| false }
       end
 
       def negate(key)
@@ -3329,6 +3663,13 @@ module MailOnRails
         snapshot_key { |_seq, msg| uids.call.include?(msg[:uid]) }
       end
 
+      # EMAILID/THREADID (RFC 8474): an exact object id.
+      def id_key(field, value)
+        id = storable_string(value) or return match_nothing
+
+        column_key(field, id)
+      end
+
       # The epoch-second window a day comparison covers; the day's
       # boundaries are taken in +zone+ (:utc for INTERNALDATE, whose
       # search keys compare UTC dates, :local for SAVEDATE).
@@ -3350,22 +3691,26 @@ module MailOnRails
       # (RFC 3501), not INTERNALDATE, "disregarding time and timezone":
       # the date is taken as written in the header, never shifted to UTC.
       # Messages without a parseable Date header don't match.
-      def sent_date_key(str, &compare)
+      def sent_date_key(str, op)
         day = parse_search_date(str)
-        raw_key do |_seq, msg|
-          value = Imap::Mime.parse_headers(Imap::Mime.split_header(msg[:raw].to_s)[0])["date"]&.first
-          # StandardError: Date.parse raises RangeError too, and one
-          # message's hostile header must not fail the mailbox's search.
-          sent_day = begin
-            value && Date.parse(value)
-          rescue StandardError
-            nil
+        raw_key(:sent, op, day) do |_seq, msg|
+          sent_day = search_sent_day(msg)
+          next false if sent_day.nil?
+
+          case op
+          when :since then sent_day >= day
+          when :before then sent_day < day
+          else sent_day == day
           end
-          !sent_day.nil? && compare.call(sent_day, day)
         end
       end
 
+      # date = date-day "-" date-month "-" date-year, the year four
+      # digits (RFC 3501): strptime alone reads "1-Jan-99999", a date no
+      # timestamp column holds.
       def parse_search_date(str)
+        raise ArgumentError unless str.to_s.match?(/\A\d{1,2}-[A-Za-z]{3}-\d{4}\z/)
+
         Date.strptime(str.to_s, "%d-%b-%Y")
       rescue ArgumentError
         raise SearchSyntaxError, "Invalid date #{echo_token(str)}"
@@ -3386,7 +3731,9 @@ module MailOnRails
         rescue ArgumentError
           raise SearchSyntaxError, "Invalid interval #{echo_token(str)}"
         end
-        cutoff = Time.now.to_i - seconds
+        # No message is older than this many seconds (three centuries);
+        # the clamp keeps the cutoff a time a column can be compared with.
+        cutoff = Time.now.to_i - seconds.clamp(0, 10_000_000_000)
         column_key("internal_date", op == :older ? (..cutoff) : (cutoff..))
       end
 
@@ -3399,13 +3746,14 @@ module MailOnRails
         name = name.downcase
         value = value.downcase
         if PUSHDOWN_HEADERS.include?(name) && @store.respond_to?(:search_header) && value.match?(/[[:alnum:]]/)
-          uids = pushdown_uids(:header, name, value) { @store.search_header(@selected[:mailbox_id], name, value) }
+          text = storable_string(value) or return match_nothing
+
+          uids = pushdown_uids(:header, name, text) { @store.search_header(@selected[:mailbox_id], name, text) }
           return snapshot_key { |_seq, msg| uids.call.include?(msg[:uid]) }
         end
 
-        raw_key do |_seq, msg|
-          headers = Imap::Mime.parse_headers(Imap::Mime.split_header(msg[:raw].to_s)[0])
-          headers[name].to_a.any? { |v| v.downcase.include?(value) }
+        raw_key(:header, name, value) do |_seq, msg|
+          search_header_values(msg, name).any? { |v| holds?(v, value) }
         end
       end
 
@@ -3419,7 +3767,9 @@ module MailOnRails
       def content_key(value, scope)
         return substring_key(value, scope) unless @store.respond_to?(:search_text) && value.match?(/[[:alnum:]]/)
 
-        uids = pushdown_uids(:text, scope, value) { @store.search_text(@selected[:mailbox_id], value, scope) }
+        text = storable_string(value) or return match_nothing
+
+        uids = pushdown_uids(:text, scope, text) { @store.search_text(@selected[:mailbox_id], text, scope) }
         snapshot_key { |_seq, msg| uids.call.include?(msg[:uid]) }
       end
 
@@ -3427,11 +3777,17 @@ module MailOnRails
       # raw message (scope "text") or its body section (scope "body").
       def substring_key(value, scope)
         value = value.downcase
-        raw_key do |_seq, msg|
-          haystack = msg[:raw].to_s
-          haystack = Imap::Mime.split_header(haystack)[1] if scope == "body"
-          haystack.downcase.include?(value)
-        end
+        raw_key(:substring, scope, value) { |_seq, msg| holds?(search_haystack(msg, scope), value) }
+      end
+
+      # Substring test for the raw path. The message and the client's
+      # string each come in whatever encoding their source gave them;
+      # two that cannot be compared as text (8-bit bytes on both sides,
+      # different encodings) are compared as bytes.
+      def holds?(haystack, needle)
+        haystack.include?(needle)
+      rescue Encoding::CompatibilityError
+        haystack.b.include?(needle.b)
       end
 
       # -- QUOTA (RFC 2087 / RFC 9208) ---------------------------------------------
@@ -3478,6 +3834,7 @@ module MailOnRails
 
         flags, date_epoch = parse_append_args(args)
         return tagged(tag, "BAD #{flags}") if flags.is_a?(String)
+        return tagged(tag, "NO [LIMIT] APPEND failed: too many keywords on a message") if keywords_over_limit?(flags)
 
         result = @store.append(@account_id, name, message, flags, date_epoch)
         if result[:error]
@@ -3489,6 +3846,10 @@ module MailOnRails
           tagged tag, "OK [APPENDUID #{result[:uid_validity]} #{result[:uid]}] APPEND completed"
         end
       end
+
+      APPEND_DATE_TIME = /\A\d{1,2}-[A-Za-z]{3}-\d{4} \d\d:\d\d:\d\d [+-]\d{4}\z/
+      # Years 1 to 9998, so the date reads as four digits in any zone.
+      APPEND_DATE_RANGE = (Time.utc(1).to_i..Time.utc(9998, 12, 31).to_i)
 
       # Parses APPEND's optional "(flags)" and date-time arguments (shared
       # with REPLACE). Returns [flags, date_epoch] or an error String -
@@ -3505,11 +3866,17 @@ module MailOnRails
           args = args[(close_idx + 1)..] || []
         end
         if (date_str = args.shift)
+          # The RFC 3501 date-time, its year four digits: strptime alone
+          # reads a year of 99999, which a store keeps and INTERNALDATE
+          # then cannot express.
+          return "Invalid APPEND date-time" unless date_str.to_s.strip.match?(APPEND_DATE_TIME)
+
           date_epoch = begin
             Time.strptime(date_str.to_s.strip, "%d-%b-%Y %H:%M:%S %z").to_i
           rescue ArgumentError
             return "Invalid APPEND date-time"
           end
+          return "Invalid APPEND date-time" unless APPEND_DATE_RANGE.cover?(date_epoch)
         end
         return "Unexpected extra APPEND arguments" if args.any?
 
@@ -3536,6 +3903,7 @@ module MailOnRails
 
         flags, date_epoch = parse_append_args(args)
         return tagged(tag, "BAD #{flags}") if flags.is_a?(String)
+        return tagged(tag, "NO [LIMIT] REPLACE failed: too many keywords on a message") if keywords_over_limit?(flags)
 
         result = @store.append(@account_id, name, message, flags, date_epoch)
         return store_failure(tag, "REPLACE", result) if result[:error]
@@ -3586,6 +3954,7 @@ module MailOnRails
             return tagged(tag, "BAD Expected DONE")
           end
           resync
+          return if @logout
         end
       ensure
         @idling = false
@@ -3602,15 +3971,45 @@ module MailOnRails
         !io_for(@socket).wait_readable(seconds).nil?
       end
 
+      def selected_snapshot
+        if @store.respond_to?(:refresh_mailbox)
+          @store.refresh_mailbox(@account_id, @selected[:mailbox_id])
+        else
+          @store.select_mailbox(@account_id, @selected[:name])
+        end
+      end
+
+      def selected_mailbox_gone
+        @store.log(:info, "IMAP selected mailbox is gone, closing the session for #{@username} (#{peer_ip})")
+        drop_snapshot
+        untagged "BYE Selected mailbox no longer exists"
+        @logout = true
+      end
+
       # Refreshes the mailbox snapshot (on NOOP/CHECK and from the IDLE
       # loop) so clients learn about newly delivered or externally deleted
       # messages and flag changes made by other sessions.
+      #
+      # The snapshot is always the selected mailbox's own (audit
+      # 2026-12-22 L35). It used to be looked up by name while every
+      # command acts on the mailbox id: once another session renamed the
+      # folder and created the name again, this one showed the new
+      # mailbox's messages and deleted from the old one. A store with
+      # refresh_mailbox answers by id, so a rename elsewhere is followed
+      # (the name is updated); one without is asked by name and its
+      # answer is used only if it is the same mailbox. When the mailbox
+      # is gone - or the name now means another - the session ends with
+      # BYE: there is no response that tells a client its selected
+      # mailbox has been deleted, and a reconnect gives it a clean view.
       def resync
         return unless @selected
 
-        result = @store.select_mailbox(@account_id, @selected[:name])
-        return if result[:error]
+        result = selected_snapshot
+        # A store fault: no news, try again at the next poll.
+        return if result[:error] && result[:code] != :notfound
+        return selected_mailbox_gone if result[:error] || result[:mailbox_id] != @selected[:mailbox_id]
 
+        @selected[:name] = result[:name] if result[:name]
         old_flags = @flags
         new_uids = result[:messages].map(&:first)
         removed = @uids - new_uids

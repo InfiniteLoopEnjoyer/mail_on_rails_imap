@@ -30,17 +30,62 @@ class AccountCapsTest < Minitest::Test
 
   test "keywords accumulate up to the cap and no further" do
     c = selected
-    assert_match(/^a1 OK/, command(c, "a1", "STORE 1 +FLAGS.SILENT (#{keywords("a", 100)})"))
+    assert_match(/^a1 OK/, command(c, "a1", "STORE 1 +FLAGS.SILENT (#{keywords("a", 20)})"))
 
     assert_equal "a2 NO [LIMIT] STORE failed: too many keywords on a message\r\n",
-                 command(c, "a2", "STORE 1 +FLAGS.SILENT (#{keywords("b", 100)})")
-    assert_equal 100, flags_of(c, "f1").length, "the refused STORE changed nothing"
+                 command(c, "a2", "STORE 1 +FLAGS.SILENT (#{keywords("b", 20)})")
+    assert_equal 20, flags_of(c, "f1").length, "the refused STORE changed nothing"
 
     # Up to the cap exactly is fine, and so is re-adding what is there.
-    assert_match(/^a3 OK/, command(c, "a3", "STORE 1 +FLAGS.SILENT (#{keywords("b", Server::MAX_KEYWORDS - 100)})"))
-    assert_match(/^a4 OK/, command(c, "a4", "STORE 1 +FLAGS.SILENT (#{keywords("A", 100)})"))
+    assert_match(/^a3 OK/, command(c, "a3", "STORE 1 +FLAGS.SILENT (#{keywords("b", Server::MAX_KEYWORDS - 20)})"))
+    assert_match(/^a4 OK/, command(c, "a4", "STORE 1 +FLAGS.SILENT (#{keywords("A", 20)})"))
     assert_equal Server::MAX_KEYWORDS, flags_of(c, "f2").length
     assert_match(/\Aa5 NO \[LIMIT\]/, command(c, "a5", "STORE 1 +FLAGS (one-more)"))
+  end
+
+  # Audit 2026-12-22 L31: the count alone left 128 keywords of 255 bytes,
+  # 32 KiB of flags a message. The bytes are bounded too, on every path
+  # that writes flags.
+  test "a message's keywords are bounded in bytes together, not only in number" do
+    c = selected
+    long = ->(prefix, count) { (1..count).map { |i| "#{prefix}#{i}".ljust(255, "x") }.join(" ") }
+
+    assert_equal "a1 NO [LIMIT] STORE failed: too many keywords on a message\r\n",
+                 command(c, "a1", "STORE 1 +FLAGS.SILENT (#{long.call("k", 5)})")
+    assert_equal "a2 NO [LIMIT] STORE failed: too many keywords on a message\r\n",
+                 command(c, "a2", "UID STORE 1 FLAGS (#{long.call("k", 5)})")
+    assert_match(/^a3 OK/, command(c, "a3", "STORE 1 +FLAGS.SILENT (#{long.call("k", 4)})"))
+    assert_equal "a4 NO [LIMIT] STORE failed: too many keywords on a message\r\n",
+                 command(c, "a4", "STORE 1 +FLAGS.SILENT (k5-more)")
+    assert_equal 4, flags_of(c, "f").length
+    assert_operator flags_of(c, "g").sum(&:bytesize), :<=, Server::MAX_MESSAGE_KEYWORD_BYTES
+  end
+
+  test "a flag list naming more keywords than a message may carry is NO [LIMIT] on STORE, APPEND and REPLACE" do
+    c = selected
+    many = keywords("kw", Server::MAX_KEYWORDS + 1)
+
+    assert_equal "a1 NO [LIMIT] STORE failed: too many keywords on a message\r\n", command(c, "a1", "STORE 1 FLAGS (#{many})")
+    assert_equal "a2 NO [LIMIT] APPEND failed: too many keywords on a message\r\n",
+                 append(c, "a2", "INBOX", "Subject: x\r\n\r\nb\r\n", flags: many.split)
+    raw = "Subject: y\r\n\r\nb\r\n"
+    c.write("a3 REPLACE 1 INBOX (#{many}) {#{raw.bytesize}+}\r\n#{raw}\r\n")
+    assert_equal "a3 NO [LIMIT] REPLACE failed: too many keywords on a message\r\n", read_until_tagged(c, "a3")
+    assert_match(/^\* STATUS "INBOX" \(MESSAGES 1\)/, command(c, "a4", "STATUS INBOX (MESSAGES)"))
+    # System flags are not keywords, and a full complement is fine.
+    assert_match(/^a5 OK/, append(c, "a5", "INBOX", raw, flags: keywords("kw", Server::MAX_KEYWORDS).split + %w[\\Seen \\Flagged]))
+  end
+
+  # The session judges by its snapshot; the store has the last word.
+  test "keywords another session added since the snapshot still count" do
+    a = selected
+    b = connect
+    command(b, "s0", "SELECT INBOX")
+    assert_match(/^b1 OK/, command(b, "b1", "STORE 1 +FLAGS.SILENT (#{keywords("b", 20)})"))
+
+    assert_equal "a1 NO [LIMIT] STORE failed: too many keywords on a message\r\n",
+                 command(a, "a1", "STORE 1 +FLAGS.SILENT (#{keywords("a", 20)})")
+    assert_equal 20, flags_of(b, "f").length
   end
 
   test "a message at the keyword cap can still be marked seen, flagged and deleted" do
@@ -62,7 +107,9 @@ class AccountCapsTest < Minitest::Test
   # A message that was already over the cap (stored before it existed, or
   # by another writer) is not locked: system flags still apply to it.
   test "a message already over the cap still takes system flags" do
-    @store.append(@account_id, "INBOX", "Subject: one\r\n\r\nbody\r\n", (1..300).map { |i| "legacy#{i}" }, nil)
+    @store.append(@account_id, "INBOX", "Subject: one\r\n\r\nbody\r\n", [], nil)
+    # Planted behind the store's own check, as a row from before it.
+    @store.send(:mailbox_by_id, inbox_id)[:messages].first[:flags].concat((1..300).map { |i| "legacy#{i}" })
     c = connect
     command(c, "s0", "SELECT INBOX")
 
